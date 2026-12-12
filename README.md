@@ -45,10 +45,12 @@ Every route except `GET /health` requires a [NIP-98](https://github.com/nostr-pr
 | Method | Path | Body / query | Result |
 | --- | --- | --- | --- |
 | `GET` | `/health` | — | `{ ok, service }` |
-| `POST` | `/register` | `{ deviceToken, environment?, bundleId?, relays? }` | stores the token under the verified pubkey and refreshes the relay subscription |
-| `DELETE` | `/register` | optional `?deviceToken=` | drops that token, or every token and the pending cache when the query is omitted |
+| `POST` | `/register` | `deviceToken` or `device_token`, optional `environment`, `bundleId` or `bundle_id`, `relays` | stores the token under the verified pubkey and refreshes the relay subscription |
+| `DELETE` | `/register` | optional `?deviceToken=`, or JSON `deviceToken` or `device_token` | drops that token, or every token and the pending cache when the query and the token are both omitted |
 | `GET` | `/pending` | — | `{ events }` of raw kind-1059 wraps from the last 15 minutes |
-| `POST` | `/publish` | `{ event, relay, resolveEventId? }` | publishes `["EVENT", event]` to that `wss://` relay and, on `OK`, drops `resolveEventId` from this patron's queue |
+| `POST` | `/publish` | `event`, `relay`, optional `resolveEventId` or `resolve_event_id` | publishes `["EVENT", event]` to that `wss://` relay. A 64-char hex id drops that pending wrap on `OK`. `true` or `false` publishes without naming a wrap. Answers `{ ok, event_id, relay }` |
+
+CamelCase and snake_case are both accepted on those fields. When both names are present they must match (device tokens and event ids ignore case) and the camelCase value is used. `resolve_event_id: true` is what Pricing Studio Watch sends; it is not an event id.
 
 `relay` must be `wss://`. `localhost`, loopback, and private IP literals are rejected.
 

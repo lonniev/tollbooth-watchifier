@@ -123,6 +123,32 @@ function deviceToken(value: unknown): string | null {
   return TOKEN_RE.test(token) && token.length % 2 === 0 ? token : null;
 }
 
+function objectBody(body: unknown): Record<string, unknown> | null {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return null;
+  return body as Record<string, unknown>;
+}
+
+/**
+ * Reads `camel` or `snake`. CamelCase is used when both are present.
+ * Unequal values are rejected. `foldCase` treats hex strings as equal
+ * aside from case, which is how device tokens and event ids are stored.
+ */
+function aliased(body: unknown, camel: string, snake: string, conflict: string, foldCase = false): unknown {
+  const row = objectBody(body);
+  if (!row) return undefined;
+  const hasCamel = Object.hasOwn(row, camel);
+  const hasSnake = Object.hasOwn(row, snake);
+  if (hasCamel && hasSnake && !aliasAgrees(row[camel], row[snake], foldCase)) throw fail(conflict, 400);
+  if (hasCamel) return row[camel];
+  if (hasSnake) return row[snake];
+  return undefined;
+}
+
+function aliasAgrees(a: unknown, b: unknown, foldCase: boolean): boolean {
+  if (foldCase && typeof a === "string" && typeof b === "string") return a.toLowerCase() === b.toLowerCase();
+  return Object.is(a, b);
+}
+
 export function createHub(kv: HubKv, deps: HubDeps) {
   const now = () => deps.now?.() ?? Date.now();
   const defaultBundle = deps.bundleId || WATCH_BUNDLE_ID;
@@ -154,15 +180,15 @@ export function createHub(kv: HubKv, deps: HubDeps) {
 
   return {
     async register(pubkey: string, body: unknown): Promise<void> {
-      const input = body as { deviceToken?: unknown; environment?: unknown; bundleId?: unknown; relays?: unknown };
-      const token = deviceToken(input?.deviceToken);
+      const input = objectBody(body);
+      const token = deviceToken(aliased(body, "deviceToken", "device_token", "conflicting device token", true));
       if (!token) throw fail("invalid device token", 400);
-      const environment = input.environment ?? "production";
+      const environment = input?.environment ?? "production";
       if (environment !== "production" && environment !== "sandbox") throw fail("invalid environment", 400);
-      const bundleId = input.bundleId ?? defaultBundle;
+      const bundleId = aliased(body, "bundleId", "bundle_id", "conflicting bundle id") ?? defaultBundle;
       if (typeof bundleId !== "string" || !BUNDLE_RE.test(bundleId)) throw fail("invalid bundle id", 400);
       const relays: string[] = [];
-      if (input.relays !== undefined) {
+      if (input?.relays !== undefined) {
         if (!Array.isArray(input.relays)) throw fail("invalid relays", 400);
         for (const relay of input.relays) {
           const error = relayUrlError(relay);
@@ -202,20 +228,23 @@ export function createHub(kv: HubKv, deps: HubDeps) {
       return rows.sort((a, b) => b.receivedAt - a.receivedAt).map((row) => row.event);
     },
 
-    async publish(pubkey: string, body: unknown): Promise<void> {
-      const input = body as { event?: NostrEvent; relay?: unknown; resolveEventId?: unknown };
+    async publish(pubkey: string, body: unknown): Promise<{ eventId: string; relay: string }> {
+      const input = objectBody(body);
       const error = relayUrlError(input?.relay);
       if (error) throw fail(error, 400);
-      const event = input.event;
+      const event = input?.event as NostrEvent | undefined;
       if (!event || !verifyEventSignature(event)) throw fail("invalid event", 400);
+      // A 64-char hex id names one pending wrap. WatchifierClient sends a
+      // boolean instead (`resolve_event_id: true`) and has no id to name.
+      const resolveRaw = aliased(body, "resolveEventId", "resolve_event_id", "conflicting resolveEventId", true);
       let resolveId: string | undefined;
-      if (input.resolveEventId !== undefined && input.resolveEventId !== "") {
-        if (typeof input.resolveEventId !== "string" || !/^[0-9a-f]{64}$/i.test(input.resolveEventId)) {
+      if (resolveRaw !== undefined && resolveRaw !== "" && resolveRaw !== true && resolveRaw !== false) {
+        if (typeof resolveRaw !== "string" || !/^[0-9a-f]{64}$/i.test(resolveRaw)) {
           throw fail("invalid resolveEventId", 400);
         }
-        resolveId = input.resolveEventId.toLowerCase();
+        resolveId = resolveRaw.toLowerCase();
       }
-      const relay = normalizeWss(input.relay as string);
+      const relay = normalizeWss(input?.relay as string);
       let reply: unknown;
       try {
         reply = await deps.relay(relay, ["EVENT", event]);
@@ -225,6 +254,7 @@ export function createHub(kv: HubKv, deps: HubDeps) {
       const accepted = Array.isArray(reply) && reply[0] === "OK" && reply[1] === event.id && reply[2] === true;
       if (!accepted) throw fail("relay rejected event", 502);
       if (resolveId) await kv.delete(pendingKey(pubkey, resolveId));
+      return { eventId: event.id, relay };
     },
 
     async ingest(event: NostrEvent): Promise<IngestResult> {
@@ -304,7 +334,21 @@ export async function handleRequest(request: Request, hub: Hub): Promise<Respons
       return Response.json({ ok: true });
     }
     if (url.pathname === "/register" && request.method === "DELETE") {
-      const token = url.searchParams.has("deviceToken") ? url.searchParams.get("deviceToken") ?? "" : undefined;
+      // Query `deviceToken` is the original opt-out of one device. The Watch
+      // client sends `{ device_token }` in the body instead. Neither means
+      // drop every token and the pending cache.
+      let token: string | undefined;
+      if (url.searchParams.has("deviceToken")) {
+        token = url.searchParams.get("deviceToken") ?? "";
+      } else {
+        const text = await request.text();
+        if (text) {
+          const parsed: unknown = JSON.parse(text);
+          if (!objectBody(parsed)) throw fail("invalid json", 400);
+          const picked = aliased(parsed, "deviceToken", "device_token", "conflicting device token", true);
+          if (picked !== undefined) token = typeof picked === "string" ? picked : "";
+        }
+      }
       await hub.unregister(pubkey, token);
       return Response.json({ ok: true });
     }
@@ -312,8 +356,8 @@ export async function handleRequest(request: Request, hub: Hub): Promise<Respons
       return Response.json({ events: await hub.pending(pubkey) });
     }
     if (url.pathname === "/publish" && request.method === "POST") {
-      await hub.publish(pubkey, await readJson(request));
-      return Response.json({ ok: true });
+      const published = await hub.publish(pubkey, await readJson(request));
+      return Response.json({ ok: true, event_id: published.eventId, relay: published.relay });
     }
     return Response.json({ error: "not found" }, { status: 404 });
   } catch (error) {
