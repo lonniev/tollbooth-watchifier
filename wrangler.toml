@@ -17,7 +17,8 @@ name = "tollbooth-watchifier"
 main = "src/index.ts"
 compatibility_date = "2026-12-12"
 compatibility_flags = ["nodejs_compat"]
-workers_dev = true
+routes = [{ pattern = "watchifier.tollbooth-dpyc.com", custom_domain = true }]
+workers_dev = false
 
 [observability]
 enabled = true
