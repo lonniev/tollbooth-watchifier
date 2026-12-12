@@ -1,0 +1,39 @@
+# Approval wake bridge for Pricing Studio Watch.
+# Deployed by .github/workflows/deploy-worker.yml on a change to main,
+# the same way tollbooth-shortlinks deploys its redirect Worker.
+#
+# Secrets — set with `wrangler secret put`, never committed:
+#   APNS_KEY_P8              Apple APNs auth key, PKCS#8 PEM (.p8)
+#   APNS_KEY_ID              Apple key id (10 characters)
+#   APNS_TEAM_ID             Apple team id (10 characters)
+#   APNS_DEFAULT_BUNDLE_ID   com.tollbooth.dpyc.PricingStudio.watchkitapp
+#   NOSTR_RELAYS             comma-separated wss:// relays
+#                            (default: wss://relay.primal.net,wss://relay.damus.io,wss://nos.lol)
+#
+# A custom domain, once DNS is delegated, follows the shortlinks shape:
+#   routes = [{ pattern = "watch.example.com", custom_domain = true }]
+#   workers_dev = false
+name = "tollbooth-watchifier"
+main = "src/index.ts"
+compatibility_date = "2026-12-12"
+compatibility_flags = ["nodejs_compat"]
+workers_dev = true
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.01
+
+[[durable_objects.bindings]]
+name = "WATCHIFIER_HUB"
+class_name = "WatchifierHub"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["WatchifierHub"]

@@ -1,0 +1,47 @@
+# Deploys the watchifier Worker.
+#
+# A change to it on main deploys it, the same shape as
+# tollbooth-shortlinks/.github/workflows/deploy-worker.yml.
+#
+# Needs two repo secrets: CLOUDFLARE_API_TOKEN (Workers Scripts edit) and
+# CLOUDFLARE_ACCOUNT_ID. APNs and relay secrets stay on the Worker
+# (`wrangler secret put`); this workflow only ships code.
+name: Deploy Worker
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - src/**
+      - wrangler.toml
+      - package.json
+      - package-lock.json
+      - .github/workflows/deploy-worker.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+
+      - run: npm ci
+
+      - name: Deploy
+        uses: cloudflare/wrangler-action@v4
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: deploy
