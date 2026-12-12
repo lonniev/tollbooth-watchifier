@@ -203,6 +203,11 @@ describe("publish", () => {
       resolveEventId: pendingA.id,
     }), hub);
     expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      ok: true,
+      event_id: outbound.id,
+      relay: "wss://relay.damus.io",
+    });
     expect(relays).toEqual([{ url: "wss://relay.damus.io", frame: ["EVENT", outbound] }]);
     expect(await hub.pending(a.pk)).toEqual([]);
     const cross = await handleRequest(authed(`${BASE}/publish`, "POST", a.sk, {
@@ -266,6 +271,194 @@ describe("publish", () => {
     const unsigned = { ...outbound, sig: "00".repeat(64) };
     const bad = await handleRequest(authed(`${BASE}/publish`, "POST", a.sk, { event: unsigned, relay: "wss://nos.lol" }), hub);
     expect(bad.status).toBe(400);
+  });
+});
+
+describe("WatchifierClient snake_case", () => {
+  function outboundFrom(sk: Uint8Array) {
+    return signNostrEvent({
+      kind: 1059,
+      created_at: 1_700_000_100,
+      tags: [],
+      content: "wrapped-reply",
+    }, sk);
+  }
+
+  it("registers the Watch body: device_token, bundle_id, environment, relays", async () => {
+    const { hub, pushes } = setup();
+    const patron = keypair();
+    const created = await register(hub, patron.sk, {
+      device_token: TOKEN_A.toUpperCase(),
+      environment: "sandbox",
+      bundle_id: "com.tollbooth.dpyc.PricingStudio.watchkitapp",
+      relays: ["wss://relay.example"],
+    });
+    expect(created.status).toBe(200);
+    expect(await created.json()).toEqual({ ok: true });
+    await hub.ingest(giftWrap(patron.pk));
+    expect(pushes[0]).toMatchObject({
+      deviceToken: TOKEN_A,
+      environment: "sandbox",
+      bundleId: "com.tollbooth.dpyc.PricingStudio.watchkitapp",
+    });
+  });
+
+  it("uses camelCase when both spellings match and rejects a conflict", async () => {
+    const { hub, kv } = setup();
+    const patron = keypair();
+    const created = await register(hub, patron.sk, {
+      deviceToken: TOKEN_A,
+      device_token: TOKEN_A.toUpperCase(),
+      bundleId: "com.example.watch",
+      bundle_id: "com.example.watch",
+      environment: "production",
+    });
+    expect(created.status).toBe(200);
+    expect([...(await kv.list(`reg:${patron.pk}:`)).keys()]).toEqual([`reg:${patron.pk}:${TOKEN_A}`]);
+
+    const tokenClash = await register(hub, patron.sk, { deviceToken: TOKEN_A, device_token: TOKEN_B });
+    expect(tokenClash.status).toBe(400);
+    expect(await tokenClash.json()).toEqual({ error: "conflicting device token" });
+
+    const bundleClash = await register(hub, patron.sk, {
+      device_token: TOKEN_C,
+      bundleId: "com.example.one",
+      bundle_id: "com.example.two",
+    });
+    expect(bundleClash.status).toBe(400);
+    expect(await bundleClash.json()).toEqual({ error: "conflicting bundle id" });
+    expect([...(await kv.list(`reg:${patron.pk}:`)).keys()]).toEqual([`reg:${patron.pk}:${TOKEN_A}`]);
+  });
+
+  it("deletes one token from a device_token body and still opt-outs with no token", async () => {
+    const { hub, kv } = setup();
+    const patron = keypair();
+    await register(hub, patron.sk, { device_token: TOKEN_A });
+    await register(hub, patron.sk, { deviceToken: TOKEN_C });
+    await hub.ingest(giftWrap(patron.pk, { idSalt: "keep" }));
+
+    const removed = await handleRequest(
+      authed(`${BASE}/register`, "DELETE", patron.sk, { device_token: TOKEN_A.toUpperCase() }),
+      hub,
+    );
+    expect(removed.status).toBe(200);
+    expect([...(await kv.list(`reg:${patron.pk}:`)).keys()]).toEqual([`reg:${patron.pk}:${TOKEN_C}`]);
+    expect(await hub.pending(patron.pk)).toHaveLength(1);
+
+    const removedCamel = await handleRequest(
+      authed(`${BASE}/register`, "DELETE", patron.sk, {
+        deviceToken: TOKEN_C,
+        device_token: TOKEN_C.toUpperCase(),
+      }),
+      hub,
+    );
+    expect(removedCamel.status).toBe(200);
+    expect(await hub.registeredPubkeys()).toEqual([]);
+
+    await register(hub, patron.sk, { device_token: TOKEN_A });
+    await register(hub, patron.sk, { device_token: TOKEN_B });
+    const clash = await handleRequest(
+      authed(`${BASE}/register`, "DELETE", patron.sk, { deviceToken: TOKEN_A, device_token: TOKEN_B }),
+      hub,
+    );
+    expect(clash.status).toBe(400);
+    expect(await clash.json()).toEqual({ error: "conflicting device token" });
+    expect([...(await kv.list(`reg:${patron.pk}:`)).keys()].sort()).toEqual([
+      `reg:${patron.pk}:${TOKEN_A}`,
+      `reg:${patron.pk}:${TOKEN_B}`,
+    ]);
+
+    const bad = await handleRequest(
+      authed(`${BASE}/register`, "DELETE", patron.sk, { device_token: "zzzz" }),
+      hub,
+    );
+    expect(bad.status).toBe(400);
+    expect(await bad.json()).toEqual({ error: "invalid device token" });
+
+    const optOut = await handleRequest(authed(`${BASE}/register`, "DELETE", patron.sk, {}), hub);
+    expect(optOut.status).toBe(200);
+    expect(await kv.list(`reg:${patron.pk}:`)).toEqual(new Map());
+    expect(await kv.list(`pending:${patron.pk}:`)).toEqual(new Map());
+  });
+
+  it("publishes when resolve_event_id is true and returns the Watch receipt", async () => {
+    const { hub, relays } = setup();
+    const patron = keypair();
+    await register(hub, patron.sk, { device_token: TOKEN_A });
+    const pending = giftWrap(patron.pk, { idSalt: "still-queued" });
+    await hub.ingest(pending);
+    const outbound = outboundFrom(patron.sk);
+
+    const response = await handleRequest(authed(`${BASE}/publish`, "POST", patron.sk, {
+      event: outbound,
+      relay: "wss://relay.damus.io/",
+      resolve_event_id: true,
+    }), hub);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      ok: true,
+      event_id: outbound.id,
+      relay: "wss://relay.damus.io",
+    });
+    expect(relays).toEqual([{ url: "wss://relay.damus.io", frame: ["EVENT", outbound] }]);
+    expect(await hub.pending(patron.pk)).toEqual([pending]);
+
+    const declined = await handleRequest(authed(`${BASE}/publish`, "POST", patron.sk, {
+      event: outbound,
+      relay: "wss://nos.lol",
+      resolve_event_id: false,
+    }), hub);
+    expect(declined.status).toBe(200);
+    expect(await declined.json()).toEqual({ ok: true, event_id: outbound.id, relay: "wss://nos.lol" });
+    expect(await hub.pending(patron.pk)).toEqual([pending]);
+  });
+
+  it("resolves a snake_case event id and rejects any other resolve_event_id", async () => {
+    const { hub } = setup();
+    const patron = keypair();
+    await register(hub, patron.sk, { device_token: TOKEN_A });
+    const pending = giftWrap(patron.pk, { idSalt: "named" });
+    await hub.ingest(pending);
+    const outbound = outboundFrom(patron.sk);
+
+    const resolved = await handleRequest(authed(`${BASE}/publish`, "POST", patron.sk, {
+      event: outbound,
+      relay: "wss://nos.lol",
+      resolve_event_id: pending.id.toUpperCase(),
+    }), hub);
+    expect(resolved.status).toBe(200);
+    expect(await hub.pending(patron.pk)).toEqual([]);
+
+    const again = giftWrap(patron.pk, { idSalt: "named-again" });
+    await hub.ingest(again);
+    const both = await handleRequest(authed(`${BASE}/publish`, "POST", patron.sk, {
+      event: outbound,
+      relay: "wss://nos.lol",
+      resolveEventId: again.id.toUpperCase(),
+      resolve_event_id: again.id,
+    }), hub);
+    expect(both.status).toBe(200);
+    expect(await hub.pending(patron.pk)).toEqual([]);
+
+    for (const resolve_event_id of ["nope", "true", 1, null, { id: again.id }]) {
+      const bad = await handleRequest(authed(`${BASE}/publish`, "POST", patron.sk, {
+        event: outbound,
+        relay: "wss://nos.lol",
+        resolve_event_id,
+      }), hub);
+      expect(bad.status).toBe(400);
+      expect(await bad.json()).toEqual({ error: "invalid resolveEventId" });
+    }
+
+    const clash = await handleRequest(authed(`${BASE}/publish`, "POST", patron.sk, {
+      event: outbound,
+      relay: "wss://nos.lol",
+      resolveEventId: again.id,
+      resolve_event_id: true,
+    }), hub);
+    expect(clash.status).toBe(400);
+    expect(await clash.json()).toEqual({ error: "conflicting resolveEventId" });
+    expect(await hub.pending(patron.pk)).toEqual([]);
   });
 });
 
