@@ -1,2 +1,114 @@
-# tollbooth-watchifier
-Standalone APNs approval wake bridge and HTTPS ciphertext relay for Pricing Studio Watch (Tollbooth DPYC)
+# Tollbooth Watchifier
+
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
+
+Standalone APNs approval-wake bridge and HTTPS ciphertext relay for Pricing Studio Watch (`com.tollbooth.dpyc.PricingStudio.watchkitapp`).
+
+The bridge never holds a Nostr private key. It sees only what a public relay already sees: a recipient `#p` pubkey, an opaque kind-1059 gift wrap, the outer tag `#t: dpyc-approval`, and a timestamp. Ordinary DMs do not wake the Watch. watchOS reaches the bridge over HTTPS only (TN3135 — no Watch WebSockets).
+
+## Architecture
+
+```
+Nostr relays                         Watchifier                         Apple Watch
+wss://relay.primal.net  --kind 1059-->  Durable Object  --APNs alert-->  tap to review
+wss://relay.damus.io       #p + #t      (one hub)            (no content)
+wss://nos.lol            dpyc-approval        |
+                                              |  GET /pending   ciphertext stays encrypted
+                                              |  POST /publish  ["EVENT", signed wrap]
+                                         Watch HTTPS
+```
+
+One Durable Object, `WATCHIFIER_HUB`, holds every registration. Relay sockets subscribe only to:
+
+```json
+{ "kinds": [1059], "#p": ["<registered pubkeys>"], "#t": ["dpyc-approval"] }
+```
+
+A matching wrap sends **one** high-priority alert to that `#p` patron's registered tokens. The payload is fixed:
+
+```json
+{
+  "aps": {
+    "alert": { "title": "Allow Access", "body": "Tap to review request" },
+    "category": "courier-proof-approval",
+    "sound": "default"
+  },
+  "watchifier": "wake",
+  "courier_bridge": "wake"
+}
+```
+
+No pubkey, npub, nonce, scope, or ciphertext is placed in the alert. The Watch then calls `GET /pending` for the raw gift wrap and `POST /publish` to hand an already-signed reply to a pinned `wss://` relay.
+
+Every route except `GET /health` requires a [NIP-98](https://github.com/nostr-protocol/nips/blob/master/98.md) header, `Authorization: Nostr <base64-json>` (`kind: 27235`). The signature is checked with Schnorr/secp256k1. `u` must be the absolute request URL, `method` must match, and `created_at` must be within ±60 seconds. The patron id is `event.pubkey` from that verified event. Patron A cannot read, register, delete, or clear pending events for patron B.
+
+| Method | Path | Body / query | Result |
+| --- | --- | --- | --- |
+| `GET` | `/health` | — | `{ ok, service }` |
+| `POST` | `/register` | `{ deviceToken, environment?, bundleId?, relays? }` | stores the token under the verified pubkey and refreshes the relay subscription |
+| `DELETE` | `/register` | optional `?deviceToken=` | drops that token, or every token and the pending cache when the query is omitted |
+| `GET` | `/pending` | — | `{ events }` of raw kind-1059 wraps from the last 15 minutes |
+| `POST` | `/publish` | `{ event, relay, resolveEventId? }` | publishes `["EVENT", event]` to that `wss://` relay and, on `OK`, drops `resolveEventId` from this patron's queue |
+
+`relay` must be `wss://`. `localhost`, loopback, and private IP literals are rejected.
+
+## Shared deployment
+
+This is the deployment Lonnie runs for the official Watch build. It follows the same Cloudflare shape as [tollbooth-shortlinks](https://github.com/lonniev/tollbooth-shortlinks): `wrangler.toml`, secrets outside git, and `.github/workflows/deploy-worker.yml` on `main`.
+
+The workflow needs repo secrets `CLOUDFLARE_API_TOKEN` (Workers Scripts edit) and `CLOUDFLARE_ACCOUNT_ID`. APNs secrets are stored on the Worker, not in GitHub. A code deploy does not clear them.
+
+```bash
+npm ci
+npx wrangler login
+
+# Paste the PKCS#8 PEM, or: npx wrangler secret put APNS_KEY_P8 < AuthKey_XXXXXXXXXX.p8
+npx wrangler secret put APNS_KEY_P8
+npx wrangler secret put APNS_KEY_ID
+npx wrangler secret put APNS_TEAM_ID
+npx wrangler secret put APNS_DEFAULT_BUNDLE_ID
+# value: com.tollbooth.dpyc.PricingStudio.watchkitapp
+
+npx wrangler secret put NOSTR_RELAYS
+# value: wss://relay.primal.net,wss://relay.damus.io,wss://nos.lol
+
+npx wrangler deploy
+```
+
+`APNS_KEY_P8` is the Apple auth key for the team that signs `com.tollbooth.dpyc.PricingStudio.watchkitapp`. Pushes to that binary only succeed with that team's key. `NOSTR_RELAYS` and `APNS_DEFAULT_BUNDLE_ID` have the defaults above when the secret is unset.
+
+To pin a hostname the way shortlinks pins `go.tollbooth-dpyc.com`, set `routes` in `wrangler.toml` and `workers_dev = false`, then deploy again.
+
+## Patron self-hosting
+
+A patron can run the same Worker in their own Cloudflare account. The Watch's bridge base URL must point at that deployment (`https://tollbooth-watchifier.<account>.workers.dev`, or a custom domain).
+
+```bash
+git clone https://github.com/lonniev/tollbooth-watchifier.git
+cd tollbooth-watchifier
+npm ci
+npx wrangler login
+npx wrangler secret put APNS_KEY_P8
+npx wrangler secret put APNS_KEY_ID
+npx wrangler secret put APNS_TEAM_ID
+npx wrangler secret put APNS_DEFAULT_BUNDLE_ID
+npx wrangler secret put NOSTR_RELAYS
+npx wrangler deploy
+```
+
+Use your own Apple key, team id, and bundle id when the Watch binary is signed by you. The official Pricing Studio Watch build will not accept pushes from a different Apple team.
+
+Local development reads `.dev.vars` (gitignored) with the same names. `npm test` and `npm run typecheck` do not need those secrets.
+
+## Development
+
+```bash
+npm ci
+npm test
+npm run typecheck
+npx wrangler dev
+```
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE). Copyright 2026 Lonnie VanZandt.
