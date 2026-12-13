@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { APNS_WAKE, createApnsClient } from "../src/apns";
+import { APNS_WAKE, approvalWakePayload, createApnsClient } from "../src/apns";
 import {
   MemoryKv,
   buildApprovalFilter,
@@ -463,7 +463,7 @@ describe("WatchifierClient snake_case", () => {
 });
 
 describe("content-free dispatch", () => {
-  it("the APNs body stays the fixed wake when the wrap is full of secrets", async () => {
+  it("keeps the alert and names the pending event and registered recipient", async () => {
     const calls: { url: string; body: string }[] = [];
     const apns = createApnsClient({
       sign: async () => "hdr.pay.sig",
@@ -478,17 +478,66 @@ describe("content-free dispatch", () => {
     });
     const patron = keypair();
     await register(hub, patron.sk, { deviceToken: TOKEN_A, environment: "sandbox" });
-    const secret = `npub1example nonce=${"ab".repeat(16)} operator ciphertext ${patron.pk}`;
-    await hub.ingest(giftWrap(patron.pk, { content: secret }));
+    const secret = `npub1example nonce=${"ab".repeat(16)} operator ciphertext`;
+    const wrap = giftWrap(patron.pk, { content: secret });
+    await hub.ingest(wrap);
+    const pending = await handleRequest(authed(`${BASE}/pending`, "GET", patron.sk), hub);
+    expect(await pending.json()).toEqual({ events: [wrap] });
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe(`https://api.sandbox.push.apple.com/3/device/${TOKEN_A}`);
-    expect(calls[0].body).toBe(JSON.stringify(APNS_WAKE));
-    expect(calls[0].body.includes(patron.pk)).toBe(false);
-    expect(calls[0].body.includes("npub")).toBe(false);
-    expect(calls[0].body.includes("nonce")).toBe(false);
-    expect(calls[0].body.includes("operator")).toBe(false);
-    expect(calls[0].body.includes("ciphertext")).toBe(false);
-    expect(calls[0].body.includes(TOKEN_A)).toBe(false);
+    expect(JSON.parse(calls[0].body)).toEqual(approvalWakePayload(wrap.id, patron.pk));
+    expect(calls[0].body).toBe(JSON.stringify({
+      ...APNS_WAKE,
+      dpyc: { eventId: wrap.id, recipient: patron.pk },
+    }));
+    expect((await hub.pending(patron.pk))[0].id).toBe(wrap.id);
+    for (const hidden of [secret, "npub", "nonce", "operator", "ciphertext", TOKEN_A]) {
+      expect(calls[0].body.includes(hidden)).toBe(false);
+    }
+  });
+
+  it("lowercases the event id so the push matches the pending row", async () => {
+    const { hub, pushes } = setup();
+    const patron = keypair();
+    await register(hub, patron.sk, { deviceToken: TOKEN_A });
+    const wrap = giftWrap(patron.pk, { idSalt: "case" });
+    wrap.id = wrap.id.toUpperCase();
+    await hub.ingest(wrap);
+    const pendingId = (await hub.pending(patron.pk))[0].id;
+    expect(pendingId).toBe(wrap.id.toLowerCase());
+    expect(pushes[0].eventId).toBe(pendingId);
+    expect(pushes[0].recipient).toBe(patron.pk);
+  });
+
+  it("sends each matching recipient when one token is registered for several", async () => {
+    const { hub, pushes } = setup();
+    const a = keypair();
+    const b = keypair();
+    const author = keypair();
+    await register(hub, a.sk, { deviceToken: TOKEN_A });
+    await register(hub, b.sk, { deviceToken: TOKEN_A });
+    const both = signNostrEvent({
+      kind: 1059,
+      created_at: 1_700_000_000,
+      tags: [["p", a.pk], ["p", b.pk], ["t", "dpyc-approval"]],
+      content: "opaque",
+    }, author.sk);
+    await hub.ingest(both);
+    expect(pushes.map((push) => ({ token: push.deviceToken, recipient: push.recipient, eventId: push.eventId }))).toEqual([
+      { token: TOKEN_A, recipient: a.pk, eventId: both.id },
+      { token: TOKEN_A, recipient: b.pk, eventId: both.id },
+    ]);
+
+    const onlyA = signNostrEvent({
+      kind: 1059,
+      created_at: 1_700_000_001,
+      tags: [["p", a.pk], ["t", "dpyc-approval"]],
+      content: "only-a",
+    }, author.sk);
+    await hub.ingest(onlyA);
+    expect(pushes.slice(2).map((push) => push.recipient)).toEqual([a.pk]);
+    expect(pushes[2].eventId).toBe(onlyA.id);
+    expect(pushes[2].deviceToken).toBe(TOKEN_A);
   });
 });
 

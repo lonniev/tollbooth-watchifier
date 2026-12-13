@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { APNS_WAKE, createApnsClient, signEs256Jwt, type ApnsCredentials } from "../src/apns";
+import { APNS_WAKE, approvalWakePayload, createApnsClient, signEs256Jwt, type ApnsCredentials } from "../src/apns";
 import { JWT_TTL_SEC, WATCH_BUNDLE_ID } from "../src/types";
 
 const creds: ApnsCredentials = { keyP8: "unused", keyId: "KEYID12345", teamId: "TEAMID1234" };
@@ -19,8 +19,9 @@ describe("APNs wake", () => {
     const { calls, fetchImpl } = captureFetch();
     const sign = vi.fn(async () => "hdr.pay.sig");
     const client = createApnsClient({ fetchImpl, sign, now: () => 1_700_000_000_000 });
-    await client.send(creds, { deviceToken: token, environment: "production", bundleId: WATCH_BUNDLE_ID });
-    await client.send(creds, { deviceToken: token, environment: "sandbox", bundleId: WATCH_BUNDLE_ID });
+    const wake = { eventId: "ab".repeat(32), recipient: "cd".repeat(32) };
+    await client.send(creds, { deviceToken: token, environment: "production", bundleId: WATCH_BUNDLE_ID, ...wake });
+    await client.send(creds, { deviceToken: token, environment: "sandbox", bundleId: WATCH_BUNDLE_ID, ...wake });
 
     expect(calls[0].url).toBe(`https://api.push.apple.com/3/device/${token}`);
     expect(calls[1].url).toBe(`https://api.sandbox.push.apple.com/3/device/${token}`);
@@ -30,7 +31,12 @@ describe("APNs wake", () => {
       expect(headers["apns-push-type"]).toBe("alert");
       expect(headers["apns-priority"]).toBe("10");
       expect(headers["apns-topic"]).toBe(WATCH_BUNDLE_ID);
-      expect(call.init.body).toBe(JSON.stringify(APNS_WAKE));
+      expect(call.init.body).toBe(JSON.stringify(approvalWakePayload(wake.eventId, wake.recipient)));
+      const parsed = JSON.parse(String(call.init.body)) as ReturnType<typeof approvalWakePayload>;
+      expect(parsed.aps).toEqual(APNS_WAKE.aps);
+      expect(parsed.watchifier).toBe("wake");
+      expect(parsed.courier_bridge).toBe("wake");
+      expect(parsed.dpyc).toEqual(wake);
     }
     expect(sign).toHaveBeenCalledTimes(1);
   });
@@ -43,7 +49,13 @@ describe("APNs wake", () => {
       sign,
       now: () => nowMs,
     });
-    const target = { deviceToken: token, environment: "production" as const, bundleId: WATCH_BUNDLE_ID };
+    const target = {
+      deviceToken: token,
+      environment: "production" as const,
+      bundleId: WATCH_BUNDLE_ID,
+      eventId: "11".repeat(32),
+      recipient: "22".repeat(32),
+    };
     await client.send(creds, target);
     await client.send(creds, target);
     nowMs += JWT_TTL_SEC * 1000;

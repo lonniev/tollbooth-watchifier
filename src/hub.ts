@@ -289,15 +289,27 @@ export function createHub(kv: HubKv, deps: HubDeps) {
       if (targets.length === 0) return { pushed: [], ignored: "unregistered" };
 
       const stamp = now();
+      // Pending returns this object. Its `id` is lowercase hex so it matches
+      // `dpyc.eventId` on the wake (`GET /pending` → `events[].id`).
+      const stored: NostrEvent = event.id === id ? event : { ...event, id };
       const pushed: string[] = [];
       for (const pubkey of targets) {
-        await kv.put(pendingKey(pubkey, id), { event, receivedAt: stamp } satisfies PendingRecord);
+        await kv.put(pendingKey(pubkey, id), { event: stored, receivedAt: stamp } satisfies PendingRecord);
       }
       await kv.put(`seen:${id}`, stamp);
       for (const pubkey of targets) {
         for (const device of await devices(pubkey)) {
           try {
-            await deps.sendPush({ deviceToken: device.deviceToken, environment: device.environment, bundleId: device.bundleId });
+            // `recipient` is this iteration's registered pubkey (lowercase hex,
+            // the NIP-98 id the Watch registers under — not an npub). A token
+            // registered for several recipients gets one push per match.
+            await deps.sendPush({
+              deviceToken: device.deviceToken,
+              environment: device.environment,
+              bundleId: device.bundleId,
+              eventId: id,
+              recipient: pubkey,
+            });
             pushed.push(device.deviceToken);
           } catch (error) {
             console.error(JSON.stringify({ msg: "apns-failed", status: error instanceof Error ? error.message : "error" }));

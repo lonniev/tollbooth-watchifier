@@ -40,11 +40,18 @@ export interface PendingRecord {
   receivedAt: number;
 }
 
-/** What a push is allowed to know. The gift wrap never crosses this boundary. */
+/**
+ * What a push is allowed to know. The gift-wrap content never crosses this
+ * boundary. `eventId` and `recipient` name which pending wrap to open.
+ */
 export interface PushTarget {
   deviceToken: string;
   environment: ApnsEnvironment;
   bundleId: string;
+  /** Lowercase hex gift-wrap id. Same string as `GET /pending` `events[].id`. */
+  eventId: string;
+  /** Lowercase hex pubkey this push matched. NIP-98 registration id, not an npub. */
+  recipient: string;
 }
 
 /**

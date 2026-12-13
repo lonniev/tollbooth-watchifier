@@ -1,6 +1,10 @@
 import { JWT_TTL_SEC, type PushTarget } from "./types";
 
-/** Fixed wake. Identity, scope, npub, nonce, and ciphertext are not fields here. */
+/**
+ * Alert shell. Older Watch builds read `aps`, `watchifier`, and
+ * `courier_bridge` and ignore unknown keys. The shell has no npub, nonce,
+ * scope, or ciphertext. `approvalWakePayload` adds `dpyc` beside it.
+ */
 export const APNS_WAKE = {
   aps: {
     alert: { title: "Grant Proxy?", body: "Tap to review request" },
@@ -9,6 +13,21 @@ export const APNS_WAKE = {
   watchifier: "wake",
   courier_bridge: "wake",
 } as const;
+
+/**
+ * Approval-wake body. `dpyc.eventId` is the lowercase hex gift-wrap id,
+ * the same string `GET /pending` returns as `events[].id`
+ * (`WatchifierWrappedEvent.id`). `dpyc.recipient` is the lowercase hex
+ * pubkey that matched this push — the NIP-98 `/register` id, not an npub.
+ * One push is sent per matching recipient, including when one device token
+ * is registered for several of them.
+ */
+export function approvalWakePayload(eventId: string, recipient: string) {
+  return {
+    ...APNS_WAKE,
+    dpyc: { eventId, recipient },
+  };
+}
 
 export interface ApnsCredentials {
   keyP8: string;
@@ -75,7 +94,7 @@ export function createApnsClient(options: ApnsClientOptions = {}) {
           "apns-push-type": "alert",
           "apns-priority": "10",
         },
-        body: JSON.stringify(APNS_WAKE),
+        body: JSON.stringify(approvalWakePayload(target.eventId, target.recipient)),
       });
       await response.body?.cancel();
       if (!response.ok) throw new Error(`apns ${response.status}`);
