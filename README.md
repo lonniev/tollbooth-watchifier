@@ -24,7 +24,7 @@ One Durable Object, `WATCHIFIER_HUB`, holds every registration. Relay sockets su
 { "kinds": [1059], "#p": ["<registered pubkeys>"], "#t": ["dpyc-approval"] }
 ```
 
-A matching wrap sends **one** high-priority alert to that `#p` patron's registered tokens. The payload is fixed:
+A matching wrap sends **one** high-priority alert per registered device of each matching `#p` patron. The alert is unchanged so an older Watch build still shows it. `dpyc` is extra; builds that do not read it ignore the key.
 
 ```json
 {
@@ -33,11 +33,22 @@ A matching wrap sends **one** high-priority alert to that `#p` patron's register
     "sound": "default"
   },
   "watchifier": "wake",
-  "courier_bridge": "wake"
+  "courier_bridge": "wake",
+  "dpyc": {
+    "eventId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    "recipient": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+  }
 }
 ```
 
-The alert has no category, so watchOS does not attach the legacy Approve and Reject actions to this wake-only push. No pubkey, npub, nonce, scope, or ciphertext is placed in the alert. The Watch then calls `GET /pending` for the raw gift wrap and `POST /publish` to hand an already-signed reply to a pinned `wss://` relay.
+| `dpyc` field | Format | Same value as |
+| --- | --- | --- |
+| `eventId` | 64-character lowercase hex | `GET /pending` → `events[].id`, which Pricing Studio Watch decodes as `WatchifierWrappedEvent.id` |
+| `recipient` | 64-character lowercase hex pubkey | the NIP-98 pubkey stored at `POST /register` (the Watch does not send an npub; `WatchifierClient.register` sends the device token, environment, bundle id, and relays) |
+
+`recipient` is the `#p` tag that selected that registration. A device token registered for several recipients gets one push per match, and each push names the recipient that matched. The alert text still has no npub, nonce, scope, or ciphertext. The Watch then calls `GET /pending` for the raw gift wrap and `POST /publish` to hand an already-signed reply to a pinned `wss://` relay.
+
+Relay sockets reconnect when they close or error, waiting 1s, then 2s, 4s, and so on up to 60s. A 5-minute alarm is the safety net: it prunes pending wraps and reopens sockets after the Durable Object is evicted. The alarm is set on the first registration, it is not moved on later requests, and it is not scheduled again once the last registration is gone.
 
 Every route except `GET /health` requires a [NIP-98](https://github.com/nostr-protocol/nips/blob/master/98.md) header, `Authorization: Nostr <base64-json>` (`kind: 27235`). The signature is checked with Schnorr/secp256k1. `u` must be the absolute request URL, `method` must match, and `created_at` must be within ±60 seconds. The patron id is `event.pubkey` from that verified event. Patron A cannot read, register, delete, or clear pending events for patron B.
 
