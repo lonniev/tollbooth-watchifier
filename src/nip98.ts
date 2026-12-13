@@ -5,7 +5,9 @@ import { NIP98_KIND, NIP98_SKEW_SEC, type NostrEvent } from "./types";
 const HEX64 = /^[0-9a-f]{64}$/;
 const HEX128 = /^[0-9a-f]{128}$/;
 
-export type AuthResult = { ok: true; pubkey: string } | { ok: false; error: string };
+export type AuthResult =
+  | { ok: true; pubkey: string }
+  | { ok: false; error: string; pubkeyPrefix: string | null };
 
 const utf8 = (value: string) => new TextEncoder().encode(value);
 
@@ -56,6 +58,17 @@ function tag(event: NostrEvent, name: string): string | undefined {
   return event.tags.find((entry) => entry[0] === name)?.[1];
 }
 
+/** First 12 hex chars of a claimed pubkey. Non-hex or missing values stay out of logs. */
+export function claimedPubkeyPrefix(pubkey: unknown): string | null {
+  if (typeof pubkey !== "string") return null;
+  const prefix = /^[0-9a-f]{12}/i.exec(pubkey);
+  return prefix ? prefix[0].toLowerCase() : null;
+}
+
+function rejectAuth(error: string, pubkey?: unknown): AuthResult {
+  return { ok: false, error, pubkeyPrefix: claimedPubkeyPrefix(pubkey) };
+}
+
 function decodeEvent(token: string): NostrEvent | null {
   try {
     const pad = token.replace(/-/g, "+").replace(/_/g, "/");
@@ -75,11 +88,12 @@ function decodeEvent(token: string): NostrEvent | null {
 export async function verifyNip98(request: Request, nowSec = Math.floor(Date.now() / 1000)): Promise<AuthResult> {
   const header = request.headers.get("Authorization")?.trim() ?? "";
   const token = /^Nostr\s+(\S+)$/i.exec(header)?.[1];
-  if (!token) return { ok: false, error: "missing authorization" };
+  if (!token) return rejectAuth("missing authorization");
   const event = decodeEvent(token);
-  if (!event || !verifyEventSignature(event)) return { ok: false, error: "bad signature" };
-  if (event.kind !== NIP98_KIND) return { ok: false, error: "bad signature" };
-  if (Math.abs(nowSec - event.created_at) > NIP98_SKEW_SEC) return { ok: false, error: "stale authorization" };
+  const claimed = event && typeof event === "object" ? event.pubkey : undefined;
+  if (!event || !verifyEventSignature(event)) return rejectAuth("bad signature", claimed);
+  if (event.kind !== NIP98_KIND) return rejectAuth("bad signature", claimed);
+  if (Math.abs(nowSec - event.created_at) > NIP98_SKEW_SEC) return rejectAuth("stale authorization", claimed);
 
   const signedUrl = tag(event, "u");
   let signedHref: string | undefined;
@@ -88,17 +102,17 @@ export async function verifyNip98(request: Request, nowSec = Math.floor(Date.now
     signedHref = signedUrl ? new URL(signedUrl).href : undefined;
     requestHref = new URL(request.url).href;
   } catch {
-    return { ok: false, error: "url mismatch" };
+    return rejectAuth("url mismatch", claimed);
   }
-  if (signedHref !== requestHref) return { ok: false, error: "url mismatch" };
+  if (signedHref !== requestHref) return rejectAuth("url mismatch", claimed);
   if ((tag(event, "method") ?? "").toUpperCase() !== request.method.toUpperCase()) {
-    return { ok: false, error: "method mismatch" };
+    return rejectAuth("method mismatch", claimed);
   }
 
   const payload = tag(event, "payload");
   if (payload !== undefined) {
     const digest = bytesToHex(sha256(new Uint8Array(await request.clone().arrayBuffer())));
-    if (digest !== payload.toLowerCase()) return { ok: false, error: "payload mismatch" };
+    if (digest !== payload.toLowerCase()) return rejectAuth("payload mismatch", claimed);
   }
   return { ok: true, pubkey: event.pubkey.toLowerCase() };
 }

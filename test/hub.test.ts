@@ -9,8 +9,8 @@ import {
   relayUrlError,
   type Hub,
 } from "../src/hub";
-import { signNostrEvent } from "../src/nip98";
-import { PENDING_TTL_MS, WATCH_BUNDLE_ID, type NostrEvent, type PushTarget } from "../src/types";
+import { bytesToHex, signNostrEvent } from "../src/nip98";
+import { NIP98_KIND, PENDING_TTL_MS, WATCH_BUNDLE_ID, type NostrEvent, type PushTarget } from "../src/types";
 import { TOKEN_A, TOKEN_B, TOKEN_C, authed, giftWrap, keypair } from "./support";
 
 const BASE = "https://watch.example";
@@ -489,6 +489,95 @@ describe("content-free dispatch", () => {
     expect(calls[0].body.includes("operator")).toBe(false);
     expect(calls[0].body.includes("ciphertext")).toBe(false);
     expect(calls[0].body.includes(TOKEN_A)).toBe(false);
+  });
+});
+
+describe("NIP-98 auth failure log", () => {
+  function logText(spy: { mock: { calls: unknown[][] } }): string {
+    return spy.mock.calls.map((call) => call.map((part) => String(part)).join(" ")).join("\n");
+  }
+
+  it("logs a bad signature with the claimed pubkey prefix and no secret material", async () => {
+    const { hub } = setup();
+    const { sk, pk } = keypair();
+    const now = 1_700_000_000;
+    const event = signNostrEvent({
+      kind: NIP98_KIND,
+      created_at: now,
+      tags: [["u", `${BASE}/pending`], ["method", "GET"]],
+      content: "",
+    }, sk);
+    event.sig = `${event.sig.slice(0, -1)}${event.sig.endsWith("0") ? "1" : "0"}`;
+    const token = btoa(JSON.stringify(event));
+    const header = `Nostr ${token}`;
+    const request = new Request(`${BASE}/pending`, { method: "GET", headers: { Authorization: header } });
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    try {
+      const response = await handleRequest(request, hub);
+      expect(response.status).toBe(401);
+      expect(await response.json()).toEqual({ error: "bad signature" });
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(String(errorSpy.mock.calls[0][0]))).toEqual({
+        event: "nip98-auth-failed",
+        method: "GET",
+        path: "/pending",
+        reason: "bad signature",
+        pubkey_prefix: pk.slice(0, 12),
+      });
+      const dumped = `${logText(errorSpy)}\n${logText(logSpy)}`;
+      expect(dumped).not.toContain(header);
+      expect(dumped).not.toContain(token);
+      expect(dumped).not.toContain(event.sig);
+      expect(dumped).not.toContain(pk);
+      expect(dumped).not.toContain(bytesToHex(sk));
+      expect(dumped).not.toContain("Authorization");
+    } finally {
+      errorSpy.mockRestore();
+      logSpy.mockRestore();
+    }
+  });
+
+  it("logs a missing or malformed Authorization header with a null pubkey prefix", async () => {
+    const { hub } = setup();
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const secret = "super-secret-token-value";
+    try {
+      const missing = await handleRequest(
+        new Request(`${BASE}/register?deviceToken=${TOKEN_A}`, { method: "POST" }),
+        hub,
+      );
+      expect(missing.status).toBe(401);
+      expect(await missing.json()).toEqual({ error: "missing authorization" });
+      expect(JSON.parse(String(errorSpy.mock.calls[0][0]))).toEqual({
+        event: "nip98-auth-failed",
+        method: "POST",
+        path: "/register",
+        reason: "missing authorization",
+        pubkey_prefix: null,
+      });
+
+      const malformed = await handleRequest(new Request(`${BASE}/pending`, {
+        method: "GET",
+        headers: { Authorization: `Nostr ${secret}` },
+      }), hub);
+      expect(malformed.status).toBe(401);
+      expect(await malformed.json()).toEqual({ error: "bad signature" });
+      expect(JSON.parse(String(errorSpy.mock.calls[1][0]))).toEqual({
+        event: "nip98-auth-failed",
+        method: "GET",
+        path: "/pending",
+        reason: "bad signature",
+        pubkey_prefix: null,
+      });
+      const dumped = logText(errorSpy);
+      expect(dumped).not.toContain(secret);
+      expect(dumped).not.toContain(TOKEN_A);
+      expect(dumped).not.toContain("Authorization");
+      expect(dumped).not.toContain("deviceToken");
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 });
 
