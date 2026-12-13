@@ -26,12 +26,17 @@ export function authed(url: string, method: string, sk: Uint8Array, body?: unkno
 }
 
 /** Kind-1059 gift wrap. The author is a throwaway key; delivery is by `#p`. */
-export function giftWrap(recipient: string, opts: { tag?: string; kind?: number; content?: string; idSalt?: string } = {}): NostrEvent {
+export function giftWrap(
+  recipient: string,
+  opts: { tag?: string; kind?: number; content?: string; idSalt?: string; expiration?: number | string } = {},
+): NostrEvent {
   const author = keypair();
+  const tags: string[][] = [["p", recipient], ["t", opts.tag ?? "dpyc-approval"]];
+  if (opts.expiration !== undefined) tags.push(["expiration", String(opts.expiration)]);
   return signNostrEvent({
     kind: opts.kind ?? 1059,
     created_at: 1_700_000_000,
-    tags: [["p", recipient], ["t", opts.tag ?? "dpyc-approval"]],
+    tags,
     content: opts.content ?? `ciphertext-${opts.idSalt ?? "x"}`,
   }, author.sk);
 }

@@ -4,6 +4,7 @@ import {
   DEFAULT_RELAYS,
   GIFT_WRAP_KIND,
   PENDING_TTL_MS,
+  SEEN_MAX_MS,
   SERVICE,
   WATCH_BUNDLE_ID,
   type ApnsEnvironment,
@@ -45,7 +46,7 @@ export interface HubDeps {
 
 export interface IngestResult {
   pushed: string[];
-  ignored?: "shape" | "signature" | "filter" | "unregistered" | "duplicate";
+  ignored?: "shape" | "signature" | "filter" | "unregistered" | "duplicate" | "expired";
 }
 
 function fail(error: string, status: number): Error & { status: number } {
@@ -129,6 +130,32 @@ export function buildApprovalFilter(pubkeys: string[]): { kinds: number[]; "#p":
   return { kinds: [GIFT_WRAP_KIND], "#p": [...new Set(pubkeys)].sort(), "#t": [APPROVAL_TAG] };
 }
 
+/** First NIP-40 `expiration` tag, as unix seconds. Anything else is ignored. */
+function expirationUnix(tags: string[][]): number | null {
+  const raw = tags.find((entry) => entry[0] === "expiration")?.[1];
+  if (typeof raw !== "string" || !/^[0-9]{1,12}$/.test(raw)) return null;
+  return Number(raw);
+}
+
+/**
+ * Absolute expiry for a `seen:` row. The relay holds the gift wrap until its
+ * NIP-40 expiration (often about an hour), which outlives the pending queue.
+ * Retention never exceeds a day.
+ */
+function seenUntil(nowMs: number, expirationSec: number | null): number {
+  const pendingUntil = nowMs + PENDING_TTL_MS;
+  const taggedUntil = expirationSec === null ? pendingUntil : expirationSec * 1000;
+  return Math.min(Math.max(pendingUntil, taggedUntil), nowMs + SEEN_MAX_MS);
+}
+
+/** Legacy rows are the receipt time. New rows are `{ until }` in epoch ms. */
+function seenActive(seen: unknown, nowMs: number): boolean {
+  if (typeof seen === "number") return nowMs - seen <= PENDING_TTL_MS;
+  if (!seen || typeof seen !== "object") return false;
+  const until = (seen as { until?: unknown }).until;
+  return typeof until === "number" && nowMs <= until;
+}
+
 function deviceToken(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const token = value.toLowerCase();
@@ -185,8 +212,8 @@ export function createHub(kv: HubKv, deps: HubDeps) {
     for (const [key, row] of await kv.list<PendingRecord>("pending:")) {
       if (cutoff - row.receivedAt > PENDING_TTL_MS) await kv.delete(key);
     }
-    for (const [key, seenAt] of await kv.list<number>("seen:")) {
-      if (cutoff - seenAt > PENDING_TTL_MS) await kv.delete(key);
+    for (const [key, seen] of await kv.list("seen:")) {
+      if (!seenActive(seen, cutoff)) await kv.delete(key);
     }
   }
 
@@ -220,6 +247,11 @@ export function createHub(kv: HubKv, deps: HubDeps) {
         updatedAt: now(),
       };
       await kv.put(regKey(pubkey, token), record);
+      console.log(JSON.stringify({
+        msg: "register-served",
+        pubkey_prefix: pubkey.slice(0, 8),
+        token_suffix: token.slice(-8),
+      }));
     },
 
     /** Omit `deviceToken` to drop every token and the pending cache (full opt-out). */
@@ -279,7 +311,12 @@ export function createHub(kv: HubKv, deps: HubDeps) {
       if (!approved || recipients.length === 0) return { pushed: [], ignored: "filter" };
 
       const id = event.id.toLowerCase();
-      if (await kv.get(`seen:${id}`)) return { pushed: [], ignored: "duplicate" };
+      const stamp = now();
+      const expiration = expirationUnix(event.tags);
+      if (expiration !== null && expiration <= Math.floor(stamp / 1000)) {
+        return { pushed: [], ignored: "expired" };
+      }
+      if (seenActive(await kv.get(`seen:${id}`), stamp)) return { pushed: [], ignored: "duplicate" };
       const registered = new Set<string>();
       for (const key of await kv.list("reg:")) {
         const pubkey = key[0].split(":")[1];
@@ -288,7 +325,6 @@ export function createHub(kv: HubKv, deps: HubDeps) {
       const targets = recipients.filter((pubkey) => registered.has(pubkey));
       if (targets.length === 0) return { pushed: [], ignored: "unregistered" };
 
-      const stamp = now();
       // Pending returns this object. Its `id` is lowercase hex so it matches
       // `dpyc.eventId` on the wake (`GET /pending` → `events[].id`).
       const stored: NostrEvent = event.id === id ? event : { ...event, id };
@@ -296,7 +332,7 @@ export function createHub(kv: HubKv, deps: HubDeps) {
       for (const pubkey of targets) {
         await kv.put(pendingKey(pubkey, id), { event: stored, receivedAt: stamp } satisfies PendingRecord);
       }
-      await kv.put(`seen:${id}`, stamp);
+      await kv.put(`seen:${id}`, { until: seenUntil(stamp, expiration) });
       for (const pubkey of targets) {
         for (const device of await devices(pubkey)) {
           try {
@@ -387,7 +423,14 @@ export async function handleRequest(request: Request, hub: Hub): Promise<Respons
       return Response.json({ ok: true });
     }
     if (url.pathname === "/pending" && request.method === "GET") {
-      return Response.json({ events: await hub.pending(pubkey) });
+      const events = await hub.pending(pubkey);
+      console.log(JSON.stringify({
+        msg: "pending-served",
+        pubkey_prefix: pubkey.slice(0, 8),
+        count: events.length,
+        id_prefixes: events.map((event) => event.id.slice(0, 8)),
+      }));
+      return Response.json({ events });
     }
     if (url.pathname === "/publish" && request.method === "POST") {
       const published = await hub.publish(pubkey, await readJson(request));
