@@ -338,7 +338,17 @@ export async function handleRequest(request: Request, hub: Hub): Promise<Respons
   }
   try {
     const auth = await verifyNip98(request);
-    if (!auth.ok) return Response.json({ error: auth.error }, { status: 401 });
+    if (!auth.ok) {
+      // Prefix only. The Authorization header, signature, and full pubkey stay out of the log.
+      console.error(JSON.stringify({
+        event: "nip98-auth-failed",
+        method: request.method,
+        path: url.pathname,
+        reason: auth.error,
+        pubkey_prefix: auth.pubkeyPrefix,
+      }));
+      return Response.json({ error: auth.error }, { status: 401 });
+    }
     const { pubkey } = auth;
 
     if (url.pathname === "/register" && request.method === "POST") {
