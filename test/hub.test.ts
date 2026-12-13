@@ -179,6 +179,314 @@ describe("approval filter", () => {
   });
 });
 
+describe("seen dedupe window", () => {
+  const started = 1_700_000_000_000;
+
+  it("pushes a wrap with no expiration again once the 15 minute seen stamp is pruned", async () => {
+    const ctx = setup();
+    const patron = keypair();
+    await register(ctx.hub, patron.sk, { deviceToken: TOKEN_A });
+    const wrap = giftWrap(patron.pk, { idSalt: "no-expiration" });
+    expect((await ctx.hub.ingest(wrap)).pushed).toEqual([TOKEN_A]);
+
+    ctx.advance(PENDING_TTL_MS);
+    await ctx.hub.prune();
+    expect((await ctx.hub.ingest(wrap)).ignored).toBe("duplicate");
+    expect(ctx.pushes).toHaveLength(1);
+
+    ctx.advance(1);
+    await ctx.hub.prune();
+    expect((await ctx.hub.ingest(wrap)).pushed).toEqual([TOKEN_A]);
+    expect(ctx.pushes).toHaveLength(2);
+    expect(await ctx.hub.pending(patron.pk)).toEqual([wrap]);
+  });
+
+  it("treats a numeric seen stamp as a duplicate until the pending window, then forgets it", async () => {
+    const ctx = setup();
+    const patron = keypair();
+    await register(ctx.hub, patron.sk, { deviceToken: TOKEN_A });
+    const wrap = giftWrap(patron.pk, { idSalt: "legacy-seen" });
+    await ctx.kv.put(`seen:${wrap.id}`, started);
+
+    expect((await ctx.hub.ingest(wrap)).ignored).toBe("duplicate");
+    expect(ctx.pushes).toEqual([]);
+    expect(await ctx.hub.pending(patron.pk)).toEqual([]);
+
+    ctx.advance(PENDING_TTL_MS);
+    await ctx.hub.prune();
+    expect(await ctx.kv.get(`seen:${wrap.id}`)).toBe(started);
+    expect((await ctx.hub.ingest(wrap)).ignored).toBe("duplicate");
+
+    ctx.advance(1);
+    await ctx.hub.prune();
+    expect(await ctx.kv.get(`seen:${wrap.id}`)).toBeUndefined();
+    expect((await ctx.hub.ingest(wrap)).pushed).toEqual([TOKEN_A]);
+  });
+
+  it("still queues a signed wrap that carries a future expiration tag", async () => {
+    const ctx = setup();
+    const patron = keypair();
+    await register(ctx.hub, patron.sk, { deviceToken: TOKEN_A });
+    const wrap = giftWrap(patron.pk, {
+      idSalt: "future-expiration",
+      expiration: Math.floor(started / 1000) + 60 * 60,
+      content: "ciphertext-keep",
+    });
+    expect((await ctx.hub.ingest(wrap)).pushed).toEqual([TOKEN_A]);
+    expect(await ctx.hub.pending(patron.pk)).toEqual([wrap]);
+    expect((await ctx.hub.ingest(wrap)).ignored).toBe("duplicate");
+    expect(ctx.pushes).toHaveLength(1);
+  });
+
+  it("ignores a malformed expiration tag and forgets the wrap with the pending window", async () => {
+    const ctx = setup();
+    const patron = keypair();
+    await register(ctx.hub, patron.sk, { deviceToken: TOKEN_A });
+    const wrap = giftWrap(patron.pk, { idSalt: "bad-expiration", expiration: "soon" });
+    expect((await ctx.hub.ingest(wrap)).pushed).toEqual([TOKEN_A]);
+
+    ctx.advance(PENDING_TTL_MS + 1);
+    await ctx.hub.prune();
+    expect((await ctx.hub.ingest(wrap)).pushed).toEqual([TOKEN_A]);
+    expect(ctx.pushes).toHaveLength(2);
+  });
+});
+
+describe("relay redelivery", () => {
+  const started = 1_700_000_000_000;
+  const dayMs = 24 * 60 * 60 * 1000;
+
+  it("does not re-push or re-queue when a reconnect re-delivers a wrap still inside its expiration", async () => {
+    const ctx = setup();
+    const patron = keypair();
+    await register(ctx.hub, patron.sk, { deviceToken: TOKEN_A });
+    const expiration = Math.floor(started / 1000) + 60 * 60;
+    const wrap = giftWrap(patron.pk, { idSalt: "reconnect", expiration, content: "relay-still-holds-this" });
+    expect((await ctx.hub.ingest(wrap)).pushed).toEqual([TOKEN_A]);
+    expect(await ctx.kv.get(`seen:${wrap.id}`)).toEqual({ until: expiration * 1000 });
+
+    ctx.advance(PENDING_TTL_MS + 1);
+    await ctx.hub.prune();
+    expect(await ctx.hub.pending(patron.pk)).toEqual([]);
+
+    const again = await ctx.hub.ingest(wrap);
+    expect(again).toEqual({ pushed: [], ignored: "duplicate" });
+    expect(ctx.pushes).toHaveLength(1);
+    expect(await ctx.hub.pending(patron.pk)).toEqual([]);
+    expect(await ctx.kv.get<{ receivedAt: number }>(`pending:${patron.pk}:${wrap.id}`)).toBeUndefined();
+  });
+
+  it("keeps seen through the pending window when the expiration tag is sooner", async () => {
+    const ctx = setup();
+    const patron = keypair();
+    await register(ctx.hub, patron.sk, { deviceToken: TOKEN_A });
+    const expiration = Math.floor(started / 1000) + 10 * 60;
+    const wrap = giftWrap(patron.pk, { idSalt: "short-expiration", expiration });
+    await ctx.hub.ingest(wrap);
+    expect(await ctx.kv.get(`seen:${wrap.id}`)).toEqual({ until: started + PENDING_TTL_MS });
+
+    ctx.advance(12 * 60 * 1000);
+    await ctx.hub.prune();
+    expect(await ctx.kv.get(`seen:${wrap.id}`)).toEqual({ until: started + PENDING_TTL_MS });
+    expect((await ctx.hub.ingest(wrap)).ignored).toBe("expired");
+    expect(ctx.pushes).toHaveLength(1);
+    expect(await ctx.kv.get<{ receivedAt: number }>(`pending:${patron.pk}:${wrap.id}`)).toMatchObject({
+      receivedAt: started,
+    });
+  });
+
+  it("drops seen at 24 hours when the expiration tag is later", async () => {
+    const ctx = setup();
+    const patron = keypair();
+    await register(ctx.hub, patron.sk, { deviceToken: TOKEN_A });
+    const expiration = Math.floor(started / 1000) + 48 * 60 * 60;
+    const wrap = giftWrap(patron.pk, { idSalt: "capped", expiration });
+    await ctx.hub.ingest(wrap);
+    expect(await ctx.kv.get(`seen:${wrap.id}`)).toEqual({ until: started + dayMs });
+
+    ctx.advance(dayMs);
+    await ctx.hub.prune();
+    expect((await ctx.hub.ingest(wrap)).ignored).toBe("duplicate");
+    expect(await ctx.hub.pending(patron.pk)).toEqual([]);
+    expect(ctx.pushes).toHaveLength(1);
+
+    ctx.advance(1);
+    await ctx.hub.prune();
+    expect((await ctx.hub.ingest(wrap)).pushed).toEqual([TOKEN_A]);
+    expect(ctx.pushes).toHaveLength(2);
+    expect(await ctx.hub.pending(patron.pk)).toEqual([wrap]);
+  });
+
+  it("re-accepts a wrap with no expiration after the window before prune runs", async () => {
+    const ctx = setup();
+    const patron = keypair();
+    await register(ctx.hub, patron.sk, { deviceToken: TOKEN_A });
+    const wrap = giftWrap(patron.pk, { idSalt: "unread-deadline" });
+    await ctx.hub.ingest(wrap);
+    ctx.advance(PENDING_TTL_MS + 1);
+    expect((await ctx.hub.ingest(wrap)).pushed).toEqual([TOKEN_A]);
+    expect(ctx.pushes).toHaveLength(2);
+  });
+
+  it("skips a wrap whose expiration has already passed", async () => {
+    const ctx = setup();
+    const patron = keypair();
+    await register(ctx.hub, patron.sk, { deviceToken: TOKEN_A });
+    const stale = giftWrap(patron.pk, {
+      idSalt: "already-expired",
+      expiration: Math.floor(started / 1000) - 1,
+      content: "do-not-buzz",
+    });
+    expect(await ctx.hub.ingest(stale)).toEqual({ pushed: [], ignored: "expired" });
+    expect(ctx.pushes).toEqual([]);
+    expect(await ctx.hub.pending(patron.pk)).toEqual([]);
+    expect(await ctx.kv.get(`seen:${stale.id}`)).toBeUndefined();
+    expect([...(await ctx.kv.list(`pending:${patron.pk}:`)).keys()]).toEqual([]);
+
+    const now = giftWrap(patron.pk, { idSalt: "expires-this-second", expiration: Math.floor(started / 1000) });
+    expect((await ctx.hub.ingest(now)).ignored).toBe("expired");
+    expect(ctx.pushes).toEqual([]);
+
+    const nextSecond = giftWrap(patron.pk, {
+      idSalt: "one-more-second",
+      expiration: Math.floor(started / 1000) + 1,
+    });
+    expect((await ctx.hub.ingest(nextSecond)).pushed).toEqual([TOKEN_A]);
+    expect(await ctx.hub.pending(patron.pk)).toEqual([nextSecond]);
+  });
+});
+
+describe("served logs", () => {
+  function dumped(spy: { mock: { calls: unknown[][] } }): string {
+    return spy.mock.calls.map((call) => call.map((part) => String(part)).join(" ")).join("\n");
+  }
+
+  it("logs pending-served with an 8-hex pubkey, a count, and id prefixes", async () => {
+    const ctx = setup();
+    const patron = keypair();
+    await register(ctx.hub, patron.sk, { deviceToken: TOKEN_A.toUpperCase(), relays: ["wss://relay.example/path"] });
+    const older = giftWrap(patron.pk, { idSalt: "older", content: "secret-older-ciphertext" });
+    const newer = giftWrap(patron.pk, { idSalt: "newer", content: "secret-newer-ciphertext" });
+    await ctx.hub.ingest(older);
+    ctx.advance(1);
+    await ctx.hub.ingest(newer);
+
+    const request = authed(`${BASE}/pending`, "GET", patron.sk);
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await handleRequest(request, ctx.hub);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ events: [newer, older] });
+      expect(logSpy).toHaveBeenCalledTimes(1);
+      const logged = JSON.parse(String(logSpy.mock.calls[0][0]));
+      expect(logged).toEqual({
+        msg: "pending-served",
+        pubkey_prefix: patron.pk.slice(0, 8),
+        count: 2,
+        id_prefixes: [newer.id.slice(0, 8), older.id.slice(0, 8)],
+      });
+      expect(logged.pubkey_prefix).toHaveLength(8);
+      expect(logged.id_prefixes).toEqual([expect.stringMatching(/^[0-9a-f]{8}$/), expect.stringMatching(/^[0-9a-f]{8}$/)]);
+      const text = `${dumped(logSpy)}\n${dumped(errorSpy)}`;
+      const authorization = request.headers.get("Authorization");
+      expect(authorization).toBeTruthy();
+      for (const secret of [
+        patron.pk,
+        newer.id,
+        older.id,
+        newer.content,
+        older.content,
+        newer.sig,
+        older.sig,
+        TOKEN_A,
+        TOKEN_A.toUpperCase(),
+        authorization,
+        "relay.example",
+        "secret-older-ciphertext",
+        "secret-newer-ciphertext",
+      ]) {
+        expect(text).not.toContain(secret);
+      }
+    } finally {
+      logSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("logs an empty pending list and stays quiet when the request is refused", async () => {
+    const ctx = setup();
+    const patron = keypair();
+    await register(ctx.hub, patron.sk, { deviceToken: TOKEN_A });
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const empty = await handleRequest(authed(`${BASE}/pending`, "GET", patron.sk), ctx.hub);
+      expect(await empty.json()).toEqual({ events: [] });
+      expect(JSON.parse(String(logSpy.mock.calls[0][0]))).toEqual({
+        msg: "pending-served",
+        pubkey_prefix: patron.pk.slice(0, 8),
+        count: 0,
+        id_prefixes: [],
+      });
+
+      const denied = await handleRequest(new Request(`${BASE}/pending`), ctx.hub);
+      expect(denied.status).toBe(401);
+      expect(logSpy).toHaveBeenCalledTimes(1);
+      expect(dumped(logSpy)).not.toContain(TOKEN_A);
+      expect(dumped(errorSpy)).not.toContain("pending-served");
+      expect(dumped(errorSpy)).not.toContain(patron.pk);
+    } finally {
+      logSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("logs register-served with the pubkey prefix and token suffix only", async () => {
+    const { hub } = setup();
+    const patron = keypair();
+    const request = authed(`${BASE}/register`, "POST", patron.sk, {
+      device_token: TOKEN_A.toUpperCase(),
+      environment: "sandbox",
+      bundle_id: "com.tollbooth.dpyc.PricingStudio.watchkitapp",
+      relays: ["wss://relay.example/path"],
+    });
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const created = await handleRequest(request, hub);
+      expect(created.status).toBe(200);
+      expect(await created.json()).toEqual({ ok: true });
+      expect(logSpy).toHaveBeenCalledTimes(1);
+      const logged = JSON.parse(String(logSpy.mock.calls[0][0]));
+      expect(logged).toEqual({
+        msg: "register-served",
+        pubkey_prefix: patron.pk.slice(0, 8),
+        token_suffix: TOKEN_A.slice(-8),
+      });
+      expect(logged.pubkey_prefix).toHaveLength(8);
+      expect(logged.token_suffix).toHaveLength(8);
+      expect(logged.token_suffix).toBe(logged.token_suffix.toLowerCase());
+      const text = `${dumped(logSpy)}\n${dumped(errorSpy)}`;
+      const authorization = request.headers.get("Authorization");
+      for (const secret of [patron.pk, TOKEN_A, TOKEN_A.toUpperCase(), authorization, "sandbox", "relay.example", "watchkitapp"]) {
+        expect(text).not.toContain(secret);
+      }
+
+      const rejected = await handleRequest(
+        authed(`${BASE}/register`, "POST", patron.sk, { deviceToken: "zzzz" }),
+        hub,
+      );
+      expect(rejected.status).toBe(400);
+      expect(logSpy).toHaveBeenCalledTimes(1);
+      expect(dumped(logSpy)).not.toContain("zzzz");
+    } finally {
+      logSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+});
+
 describe("publish", () => {
   it("forwards a signed event and resolves only that patron's pending id", async () => {
     const { hub, relays } = setup();

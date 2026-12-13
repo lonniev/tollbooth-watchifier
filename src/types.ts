@@ -7,6 +7,8 @@ export const GIFT_WRAP_KIND = 1059;
 export const NIP98_KIND = 27235;
 export const NIP98_SKEW_SEC = 60;
 export const PENDING_TTL_MS = 15 * 60 * 1000;
+/** `seen:` retention cap. A NIP-40 expiration later than this is clipped. */
+export const SEEN_MAX_MS = 24 * 60 * 60 * 1000;
 export const JWT_TTL_SEC = 50 * 60;
 
 export const DEFAULT_RELAYS = [
