@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { createApnsClient } from "./apns";
-import { createHub, handleRequest, parseRelayList, publishToRelay, type Hub, type HubKv } from "./hub";
+import { createHub, handleRequest, parseRelayList, publishToRelay, relayFetchUrl, type Hub, type HubKv } from "./hub";
 import { SERVICE, WATCH_BUNDLE_ID, type Env, type NostrEvent } from "./types";
 
 const apns = createApnsClient();
@@ -75,7 +75,7 @@ export class WatchifierHub extends DurableObject<Env> {
 
   private async openRelay(url: string, filter: unknown, filterKey: string): Promise<void> {
     try {
-      const response = await fetch(url, { headers: { Upgrade: "websocket" } });
+      const response = await fetch(relayFetchUrl(url), { headers: { Upgrade: "websocket" } });
       const ws = response.webSocket;
       if (!ws) return;
       ws.accept();
@@ -88,7 +88,8 @@ export class WatchifierHub extends DurableObject<Env> {
       ws.send(JSON.stringify(["REQ", "watchifier", filter]));
       this.sockets.set(url, { ws, filterKey });
     } catch (error) {
-      console.error(JSON.stringify({ msg: "relay-connect-failed", relay: url, error: error instanceof Error ? error.name : "error" }));
+      const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
+      console.error(JSON.stringify({ msg: "relay-connect-failed", relay: url, error: detail }));
     }
   }
 
