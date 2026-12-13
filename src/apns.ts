@@ -3,8 +3,7 @@ import { JWT_TTL_SEC, type PushTarget } from "./types";
 /** Fixed wake. Identity, scope, npub, nonce, and ciphertext are not fields here. */
 export const APNS_WAKE = {
   aps: {
-    alert: { title: "Allow Access", body: "Tap to review request" },
-    category: "courier-proof-approval",
+    alert: { title: "Grant Proxy?", body: "Tap to review request" },
     sound: "default",
   },
   watchifier: "wake",

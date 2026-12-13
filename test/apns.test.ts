@@ -52,10 +52,14 @@ describe("APNs wake", () => {
   });
 
   it("payload has no pubkey, npub, nonce, ciphertext, or operator", () => {
+    expect(APNS_WAKE.aps.alert.title).toBe("Grant Proxy?");
+    expect(APNS_WAKE.aps.alert.body).toBe("Tap to review request");
+    expect(APNS_WAKE.aps).not.toHaveProperty("category");
+    const wire = JSON.parse(JSON.stringify(APNS_WAKE)) as { aps: { category?: string } };
+    expect(wire.aps.category).toBeUndefined();
     expect(APNS_WAKE).toEqual({
       aps: {
-        alert: { title: "Allow Access", body: "Tap to review request" },
-        category: "courier-proof-approval",
+        alert: { title: "Grant Proxy?", body: "Tap to review request" },
         sound: "default",
       },
       watchifier: "wake",

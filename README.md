@@ -29,8 +29,7 @@ A matching wrap sends **one** high-priority alert to that `#p` patron's register
 ```json
 {
   "aps": {
-    "alert": { "title": "Allow Access", "body": "Tap to review request" },
-    "category": "courier-proof-approval",
+    "alert": { "title": "Grant Proxy?", "body": "Tap to review request" },
     "sound": "default"
   },
   "watchifier": "wake",
@@ -38,7 +37,7 @@ A matching wrap sends **one** high-priority alert to that `#p` patron's register
 }
 ```
 
-No pubkey, npub, nonce, scope, or ciphertext is placed in the alert. The Watch then calls `GET /pending` for the raw gift wrap and `POST /publish` to hand an already-signed reply to a pinned `wss://` relay.
+The alert has no category, so watchOS does not attach the legacy Approve and Reject actions to this wake-only push. No pubkey, npub, nonce, scope, or ciphertext is placed in the alert. The Watch then calls `GET /pending` for the raw gift wrap and `POST /publish` to hand an already-signed reply to a pinned `wss://` relay.
 
 Every route except `GET /health` requires a [NIP-98](https://github.com/nostr-protocol/nips/blob/master/98.md) header, `Authorization: Nostr <base64-json>` (`kind: 27235`). The signature is checked with Schnorr/secp256k1. `u` must be the absolute request URL, `method` must match, and `created_at` must be within ±60 seconds. The patron id is `event.pubkey` from that verified event. Patron A cannot read, register, delete, or clear pending events for patron B.
 
