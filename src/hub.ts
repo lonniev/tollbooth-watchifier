@@ -79,6 +79,18 @@ export function normalizeWss(raw: string): string {
   return url.pathname === "/" && href.endsWith("/") ? href.slice(0, -1) : href;
 }
 
+/**
+ * Workers `fetch()` rejects `ws:` and `wss:` (`fetch_refuses_unknown_protocols`).
+ * The handshake is still `Upgrade: websocket`; only the scheme passed to `fetch()` changes.
+ * Callers keep the original `wss://` string for logs, maps, and relay identity.
+ */
+export function relayFetchUrl(relayUrl: string): string {
+  const match = /^(wss?):/i.exec(relayUrl);
+  if (!match) return relayUrl;
+  const httpScheme = match[1].toLowerCase() === "wss" ? "https:" : "http:";
+  return httpScheme + relayUrl.slice(match[0].length);
+}
+
 function isBlockedIp(host: string): boolean {
   // IPv4-mapped literals are a common loopback bypass (`::ffff:127.0.0.1`).
   if (host.includes("::ffff:")) return true;
@@ -377,7 +389,7 @@ async function readJson(request: Request): Promise<unknown> {
 /** One-shot `["EVENT", event]` publish. Resolves with the relay's `OK` frame. */
 export function publishToRelay(url: string, frame: unknown[], fetchImpl: typeof fetch = fetch): Promise<unknown> {
   const eventId = (frame[1] as NostrEvent | undefined)?.id;
-  return fetchImpl(url, { headers: { Upgrade: "websocket" } }).then((response) => {
+  return fetchImpl(relayFetchUrl(url), { headers: { Upgrade: "websocket" } }).then((response) => {
     const ws = response.webSocket;
     if (!ws) throw new Error("relay upgrade failed");
     ws.accept();
