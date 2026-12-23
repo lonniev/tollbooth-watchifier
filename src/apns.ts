@@ -7,7 +7,7 @@ import { JWT_TTL_SEC, type PushTarget } from "./types";
  */
 export const APNS_WAKE = {
   aps: {
-    alert: { title: "Grant Proxy?", body: "Tap to review request" },
+    alert: { title: "Tollbooth DPYC...", body: "Tap to review request" },
     sound: "default",
   },
   watchifier: "wake",
