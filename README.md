@@ -29,7 +29,7 @@ A matching wrap sends **one** high-priority alert per registered device of each 
 ```json
 {
   "aps": {
-    "alert": { "title": "Grant Proxy?", "body": "Tap to review request" },
+    "alert": { "title": "Tollbooth DPYC...", "body": "Tap to review request" },
     "sound": "default"
   },
   "watchifier": "wake",
