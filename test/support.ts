@@ -44,3 +44,4 @@ export function giftWrap(
 export const TOKEN_A = "ab".repeat(32);
 export const TOKEN_B = "cd".repeat(32);
 export const TOKEN_C = "ef".repeat(32);
+export const TOKEN_D = "12".repeat(32);

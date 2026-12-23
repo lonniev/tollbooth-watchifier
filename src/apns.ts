@@ -29,6 +29,18 @@ export function approvalWakePayload(eventId: string, recipient: string) {
   };
 }
 
+/**
+ * Silent iOS/iPadOS wake. Pricing Studio's `CourierBridgeWake.isContentFreeWake`
+ * accepts this shape and rejects extra root keys (`watchifier`, `dpyc`, npub,
+ * ciphertext). `reason` is the optional machine code the app already logs.
+ * Headers must be `apns-push-type: background` and `apns-priority: 5`.
+ */
+export const APNS_BACKGROUND_WAKE = {
+  aps: { "content-available": 1 },
+  courier_bridge: "wake",
+  reason: "payment_approval_consent",
+} as const;
+
 export interface ApnsCredentials {
   keyP8: string;
   keyId: string;
@@ -86,15 +98,18 @@ export function createApnsClient(options: ApnsClientOptions = {}) {
       if (!cache || cache.until <= iat || cache.keyId !== creds.keyId) {
         cache = { token: await sign(creds, iat), until: iat + JWT_TTL_SEC, keyId: creds.keyId };
       }
+      const background = target.kind === "background";
       const response = await fetchImpl(`${apnsHost(target.environment)}/3/device/${target.deviceToken}`, {
         method: "POST",
         headers: {
           authorization: `bearer ${cache.token}`,
           "apns-topic": target.bundleId,
-          "apns-push-type": "alert",
-          "apns-priority": "10",
+          "apns-push-type": background ? "background" : "alert",
+          "apns-priority": background ? "5" : "10",
         },
-        body: JSON.stringify(approvalWakePayload(target.eventId, target.recipient)),
+        body: JSON.stringify(
+          background ? APNS_BACKGROUND_WAKE : approvalWakePayload(target.eventId, target.recipient),
+        ),
       });
       await response.body?.cancel();
       if (!response.ok) throw new Error(`apns ${response.status}`);
