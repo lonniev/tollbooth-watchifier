@@ -3,11 +3,13 @@ import {
   APPROVAL_TAG,
   DEFAULT_RELAYS,
   GIFT_WRAP_KIND,
+  IOS_BUNDLE_ID,
   PENDING_TTL_MS,
   SEEN_MAX_MS,
   SERVICE,
   WATCH_BUNDLE_ID,
   type ApnsEnvironment,
+  type DevicePlatform,
   type DeviceRecord,
   type NostrEvent,
   type PendingRecord,
@@ -162,6 +164,39 @@ function deviceToken(value: unknown): string | null {
   return TOKEN_RE.test(token) && token.length % 2 === 0 ? token : null;
 }
 
+/** Missing `platform` is a Watch token stored before iOS registration existed. */
+export function devicePlatform(record: DeviceRecord): DevicePlatform {
+  return record.platform === "ios" || record.platform === "ipados" ? record.platform : "watchos";
+}
+
+export function isBackgroundWakeDevice(record: DeviceRecord): boolean {
+  const platform = devicePlatform(record);
+  return platform === "ios" || platform === "ipados";
+}
+
+function parsePlatform(value: unknown): DevicePlatform {
+  if (value === undefined || value === null || value === "") return "watchos";
+  if (value === "watchos" || value === "ios" || value === "ipados") return value;
+  throw fail("invalid platform", 400);
+}
+
+/** `development` is the name Pricing Studio uses for the APNs sandbox. */
+function parseEnvironment(value: unknown): ApnsEnvironment {
+  if (value === undefined || value === null || value === "") return "production";
+  if (value === "production") return "production";
+  if (value === "sandbox" || value === "development") return "sandbox";
+  throw fail("invalid environment", 400);
+}
+
+function giftWrapRecipients(event: NostrEvent): string[] {
+  if (!event || event.kind !== GIFT_WRAP_KIND || !Array.isArray(event.tags)) return [];
+  return [...new Set(
+    event.tags
+      .filter((entry) => entry[0] === "p" && /^[0-9a-f]{64}$/i.test(entry[1] ?? ""))
+      .map((entry) => entry[1].toLowerCase()),
+  )];
+}
+
 function objectBody(body: unknown): Record<string, unknown> | null {
   if (!body || typeof body !== "object" || Array.isArray(body)) return null;
   return body as Record<string, unknown>;
@@ -217,14 +252,59 @@ export function createHub(kv: HubKv, deps: HubDeps) {
     }
   }
 
+  /**
+   * After a relay `OK`, wake Pricing Studio on iPhone and iPad when the
+   * published kind-1059 `#p` names a patron who registered an iOS/iPadOS
+   * token. Watch consent wraps are self-DMs (`#p` is the patron). Failures
+   * stay in the log; the caller still returns the publish receipt.
+   */
+  async function wakeIosOnPublish(event: NostrEvent): Promise<void> {
+    const recipients = giftWrapRecipients(event);
+    if (recipients.length === 0) return;
+    const registered = new Set(await loadPubkeys());
+    const targets = recipients.filter((recipient) => registered.has(recipient));
+    if (targets.length === 0) return;
+    let pushes = 0;
+    for (const recipient of targets) {
+      for (const device of await devices(recipient)) {
+        if (!isBackgroundWakeDevice(device)) continue;
+        try {
+          await deps.sendPush({
+            kind: "background",
+            deviceToken: device.deviceToken,
+            environment: device.environment,
+            bundleId: device.bundleId,
+          });
+          pushes += 1;
+        } catch (error) {
+          console.error(JSON.stringify({ msg: "apns-failed", status: error instanceof Error ? error.message : "error" }));
+        }
+      }
+    }
+    if (pushes > 0) {
+      console.log(JSON.stringify({
+        msg: "consent-wake",
+        eventId: event.id.toLowerCase().slice(0, 8),
+        recipients: targets.length,
+        pushes,
+      }));
+    }
+  }
+
   return {
     async register(pubkey: string, body: unknown): Promise<void> {
       const input = objectBody(body);
       const token = deviceToken(aliased(body, "deviceToken", "device_token", "conflicting device token", true));
       if (!token) throw fail("invalid device token", 400);
-      const environment = input?.environment ?? "production";
-      if (environment !== "production" && environment !== "sandbox") throw fail("invalid environment", 400);
-      const bundleId = aliased(body, "bundleId", "bundle_id", "conflicting bundle id") ?? defaultBundle;
+      const environment = parseEnvironment(input?.environment);
+      const platform = parsePlatform(input?.platform);
+      const bundleFallback = platform === "watchos" ? defaultBundle : IOS_BUNDLE_ID;
+      const namedBundle = aliased(body, "bundleId", "bundle_id", "conflicting bundle id");
+      const topic = input && Object.hasOwn(input, "topic") ? input.topic : undefined;
+      if (namedBundle !== undefined && topic !== undefined && namedBundle !== topic) {
+        throw fail("conflicting bundle id", 400);
+      }
+      const bundleId = namedBundle ?? topic ?? bundleFallback;
       if (typeof bundleId !== "string" || !BUNDLE_RE.test(bundleId)) throw fail("invalid bundle id", 400);
       const relays: string[] = [];
       if (input?.relays !== undefined) {
@@ -241,10 +321,11 @@ export function createHub(kv: HubKv, deps: HubDeps) {
       }
       const record: DeviceRecord = {
         deviceToken: token,
-        environment: environment as ApnsEnvironment,
+        environment,
         bundleId,
         relays: [...new Set(relays)],
         updatedAt: now(),
+        platform,
       };
       await kv.put(regKey(pubkey, token), record);
       console.log(JSON.stringify({
@@ -298,6 +379,10 @@ export function createHub(kv: HubKv, deps: HubDeps) {
       const accepted = Array.isArray(reply) && reply[0] === "OK" && reply[1] === event.id && reply[2] === true;
       if (!accepted) throw fail("relay rejected event", 502);
       if (resolveId) await kv.delete(pendingKey(pubkey, resolveId));
+      // Best-effort. A failed APNs call must not change the publish receipt:
+      // the relay already accepted the wrap, and Pricing Studio can still
+      // drain on the next foreground open or BGAppRefresh.
+      await wakeIosOnPublish(event);
       return { eventId: event.id, relay };
     },
 
@@ -305,9 +390,7 @@ export function createHub(kv: HubKv, deps: HubDeps) {
       if (!event || event.kind !== GIFT_WRAP_KIND || !Array.isArray(event.tags)) return { pushed: [], ignored: "shape" };
       if (!verifyEventSignature(event)) return { pushed: [], ignored: "signature" };
       const approved = event.tags.some((entry) => entry[0] === "t" && entry[1] === APPROVAL_TAG);
-      const recipients = event.tags
-        .filter((entry) => entry[0] === "p" && /^[0-9a-f]{64}$/i.test(entry[1] ?? ""))
-        .map((entry) => entry[1].toLowerCase());
+      const recipients = giftWrapRecipients(event);
       if (!approved || recipients.length === 0) return { pushed: [], ignored: "filter" };
 
       const id = event.id.toLowerCase();
@@ -335,11 +418,15 @@ export function createHub(kv: HubKv, deps: HubDeps) {
       await kv.put(`seen:${id}`, { until: seenUntil(stamp, expiration) });
       for (const pubkey of targets) {
         for (const device of await devices(pubkey)) {
+          // iOS/iPadOS tokens are silent background wakes after `POST /publish`.
+          // An approval-request alert belongs on the Watch.
+          if (isBackgroundWakeDevice(device)) continue;
           try {
             // `recipient` is this iteration's registered pubkey (lowercase hex,
             // the NIP-98 id the Watch registers under — not an npub). A token
             // registered for several recipients gets one push per match.
             await deps.sendPush({
+              kind: "alert",
               deviceToken: device.deviceToken,
               environment: device.environment,
               bundleId: device.bundleId,

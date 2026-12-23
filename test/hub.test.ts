@@ -10,8 +10,8 @@ import {
   type Hub,
 } from "../src/hub";
 import { bytesToHex, signNostrEvent } from "../src/nip98";
-import { NIP98_KIND, PENDING_TTL_MS, WATCH_BUNDLE_ID, type NostrEvent, type PushTarget } from "../src/types";
-import { TOKEN_A, TOKEN_B, TOKEN_C, authed, giftWrap, keypair } from "./support";
+import { IOS_BUNDLE_ID, NIP98_KIND, PENDING_TTL_MS, WATCH_BUNDLE_ID, type NostrEvent, type PushTarget } from "../src/types";
+import { TOKEN_A, TOKEN_B, TOKEN_C, TOKEN_D, authed, giftWrap, keypair } from "./support";
 
 const BASE = "https://watch.example";
 
@@ -813,8 +813,7 @@ describe("content-free dispatch", () => {
     await hub.ingest(wrap);
     const pendingId = (await hub.pending(patron.pk))[0].id;
     expect(pendingId).toBe(wrap.id.toLowerCase());
-    expect(pushes[0].eventId).toBe(pendingId);
-    expect(pushes[0].recipient).toBe(patron.pk);
+    expect(pushes[0]).toMatchObject({ kind: "alert", eventId: pendingId, recipient: patron.pk });
   });
 
   it("sends each matching recipient when one token is registered for several", async () => {
@@ -831,7 +830,11 @@ describe("content-free dispatch", () => {
       content: "opaque",
     }, author.sk);
     await hub.ingest(both);
-    expect(pushes.map((push) => ({ token: push.deviceToken, recipient: push.recipient, eventId: push.eventId }))).toEqual([
+    expect(pushes.map((push) => ({
+      token: push.deviceToken,
+      recipient: push.kind === "alert" ? push.recipient : null,
+      eventId: push.kind === "alert" ? push.eventId : null,
+    }))).toEqual([
       { token: TOKEN_A, recipient: a.pk, eventId: both.id },
       { token: TOKEN_A, recipient: b.pk, eventId: both.id },
     ]);
@@ -843,9 +846,8 @@ describe("content-free dispatch", () => {
       content: "only-a",
     }, author.sk);
     await hub.ingest(onlyA);
-    expect(pushes.slice(2).map((push) => push.recipient)).toEqual([a.pk]);
-    expect(pushes[2].eventId).toBe(onlyA.id);
-    expect(pushes[2].deviceToken).toBe(TOKEN_A);
+    expect(pushes.slice(2).map((push) => push.kind === "alert" ? push.recipient : null)).toEqual([a.pk]);
+    expect(pushes[2]).toMatchObject({ kind: "alert", eventId: onlyA.id, deviceToken: TOKEN_A });
   });
 });
 
@@ -974,5 +976,220 @@ describe("relay websocket", () => {
     expect(JSON.parse(sent[0])).toEqual(["EVENT", event]);
     for (const fn of listeners.get("message") ?? []) fn({ data: JSON.stringify(["OK", event.id, true, ""]) });
     await expect(pending).resolves.toEqual(["OK", event.id, true, ""]);
+  });
+});
+
+describe("iOS background wake", () => {
+  function consentWrap(patronPk: string, authorSk: Uint8Array) {
+    return signNostrEvent({
+      kind: 1059,
+      created_at: 1_700_000_100,
+      tags: [["p", patronPk], ["kind", "payment_approval_consent"], ["request_id", "req-1"]],
+      content: "wrapped-consent",
+    }, authorSk);
+  }
+
+  it("registers iPhone and iPad tokens without changing the Watch default", async () => {
+    const { hub, kv, pushes } = setup();
+    const patron = keypair();
+    const watch = await register(hub, patron.sk, { device_token: TOKEN_A });
+    expect(watch.status).toBe(200);
+    const phone = await register(hub, patron.sk, {
+      deviceToken: TOKEN_B,
+      platform: "ios",
+      environment: "development",
+    });
+    expect(phone.status).toBe(200);
+    const pad = await register(hub, patron.sk, {
+      device_token: TOKEN_C,
+      platform: "ipados",
+      topic: IOS_BUNDLE_ID,
+      environment: "sandbox",
+    });
+    expect(pad.status).toBe(200);
+
+    const rows = [...(await kv.list(`reg:${patron.pk}:`)).values()] as Array<{
+      deviceToken: string;
+      platform?: string;
+      bundleId: string;
+      environment: string;
+    }>;
+    expect(rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ deviceToken: TOKEN_A, platform: "watchos", bundleId: WATCH_BUNDLE_ID, environment: "production" }),
+      expect.objectContaining({ deviceToken: TOKEN_B, platform: "ios", bundleId: IOS_BUNDLE_ID, environment: "sandbox" }),
+      expect.objectContaining({ deviceToken: TOKEN_C, platform: "ipados", bundleId: IOS_BUNDLE_ID, environment: "sandbox" }),
+    ]));
+
+    await hub.ingest(giftWrap(patron.pk));
+    expect(pushes).toEqual([
+      expect.objectContaining({ kind: "alert", deviceToken: TOKEN_A, bundleId: WATCH_BUNDLE_ID }),
+    ]);
+  });
+
+  it("rejects an unknown platform and a topic that disagrees with bundleId", async () => {
+    const { hub } = setup();
+    const patron = keypair();
+    const badPlatform = await register(hub, patron.sk, { deviceToken: TOKEN_A, platform: "macos" });
+    expect(badPlatform.status).toBe(400);
+    expect(await badPlatform.json()).toEqual({ error: "invalid platform" });
+
+    const clash = await register(hub, patron.sk, {
+      deviceToken: TOKEN_B,
+      platform: "ios",
+      bundleId: IOS_BUNDLE_ID,
+      topic: "com.example.other",
+    });
+    expect(clash.status).toBe(400);
+    expect(await clash.json()).toEqual({ error: "conflicting bundle id" });
+    expect(await hub.registeredPubkeys()).toEqual([]);
+  });
+
+  it("treats a stored row with no platform as a Watch token", async () => {
+    const { hub, kv, pushes } = setup();
+    const patron = keypair();
+    await kv.put(`reg:${patron.pk}:${TOKEN_A}`, {
+      deviceToken: TOKEN_A,
+      environment: "production",
+      bundleId: WATCH_BUNDLE_ID,
+      relays: [],
+      updatedAt: 1_700_000_000_000,
+    });
+    await hub.ingest(giftWrap(patron.pk));
+    expect(pushes).toEqual([
+      expect.objectContaining({ kind: "alert", deviceToken: TOKEN_A }),
+    ]);
+
+    const outbound = consentWrap(patron.pk, patron.sk);
+    const published = await handleRequest(authed(`${BASE}/publish`, "POST", patron.sk, {
+      event: outbound,
+      relay: "wss://nos.lol",
+    }), hub);
+    expect(published.status).toBe(200);
+    expect(pushes).toHaveLength(1);
+  });
+
+  it("wakes every registered iPhone and iPad after a kind-1059 publish whose #p matches", async () => {
+    const { hub, pushes } = setup();
+    const patron = keypair();
+    const other = keypair();
+    await register(hub, patron.sk, { deviceToken: TOKEN_A });
+    await register(hub, patron.sk, { deviceToken: TOKEN_B, platform: "ios", bundleId: IOS_BUNDLE_ID });
+    await register(hub, patron.sk, { deviceToken: TOKEN_C, platform: "ipados", bundleId: IOS_BUNDLE_ID, environment: "sandbox" });
+    await register(hub, other.sk, { deviceToken: TOKEN_D, platform: "ios" });
+
+    const outbound = consentWrap(patron.pk, patron.sk);
+    const response = await handleRequest(authed(`${BASE}/publish`, "POST", patron.sk, {
+      event: outbound,
+      relay: "wss://relay.damus.io/",
+    }), hub);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      ok: true,
+      event_id: outbound.id,
+      relay: "wss://relay.damus.io",
+    });
+    expect(pushes).toEqual([
+      { kind: "background", deviceToken: TOKEN_B, environment: "production", bundleId: IOS_BUNDLE_ID },
+      { kind: "background", deviceToken: TOKEN_C, environment: "sandbox", bundleId: IOS_BUNDLE_ID },
+    ]);
+  });
+
+  it("does not wake iOS for a non-1059 publish, a missing #p, or a relay rejection", async () => {
+    const { hub, pushes, relay } = setup();
+    const patron = keypair();
+    await register(hub, patron.sk, { deviceToken: TOKEN_B, platform: "ios" });
+
+    const note = signNostrEvent({ kind: 1, created_at: 1_700_000_100, tags: [["p", patron.pk]], content: "nope" }, patron.sk);
+    expect((await handleRequest(authed(`${BASE}/publish`, "POST", patron.sk, {
+      event: note,
+      relay: "wss://nos.lol",
+    }), hub)).status).toBe(200);
+
+    const untagged = signNostrEvent({ kind: 1059, created_at: 1_700_000_100, tags: [], content: "opaque" }, patron.sk);
+    expect((await handleRequest(authed(`${BASE}/publish`, "POST", patron.sk, {
+      event: untagged,
+      relay: "wss://nos.lol",
+    }), hub)).status).toBe(200);
+    expect(pushes).toEqual([]);
+
+    relay.mockImplementationOnce(async () => ["OK", untagged.id, false, "blocked"]);
+    const rejected = consentWrap(patron.pk, patron.sk);
+    const failed = await handleRequest(authed(`${BASE}/publish`, "POST", patron.sk, {
+      event: rejected,
+      relay: "wss://nos.lol",
+    }), hub);
+    expect(failed.status).toBe(502);
+    expect(pushes).toEqual([]);
+  });
+
+  it("still returns the publish receipt when the iOS APNs call fails", async () => {
+    const kv = new MemoryKv();
+    const patron = keypair();
+    const hub = createHub(kv, {
+      sendPush: async (target) => {
+        if (target.kind === "background") throw new Error("apns 503");
+      },
+      relay: async (_url, frame) => ["OK", (frame[1] as NostrEvent).id, true, ""],
+    });
+    await register(hub, patron.sk, { deviceToken: TOKEN_B, platform: "ios" });
+    const outbound = consentWrap(patron.pk, patron.sk);
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const response = await handleRequest(authed(`${BASE}/publish`, "POST", patron.sk, {
+        event: outbound,
+        relay: "wss://nos.lol",
+      }), hub);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({ ok: true, event_id: outbound.id, relay: "wss://nos.lol" });
+      expect(errorSpy).toHaveBeenCalled();
+      expect(JSON.parse(String(errorSpy.mock.calls[0][0]))).toEqual({ msg: "apns-failed", status: "apns 503" });
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("sends the Pricing Studio background payload through the APNs client", async () => {
+    const calls: { url: string; headers: Record<string, string>; body: string }[] = [];
+    const apns = createApnsClient({
+      sign: async () => "hdr.pay.sig",
+      fetchImpl: async (url, init) => {
+        calls.push({
+          url: String(url),
+          headers: init?.headers as Record<string, string>,
+          body: String(init?.body),
+        });
+        return new Response(null, { status: 200 });
+      },
+    });
+    const hub = createHub(new MemoryKv(), {
+      sendPush: (target) => apns.send({ keyP8: "k", keyId: "id", teamId: "team" }, target),
+      relay: async (_url, frame) => ["OK", (frame[1] as NostrEvent).id, true, ""],
+    });
+    const patron = keypair();
+    await register(hub, patron.sk, {
+      deviceToken: TOKEN_B,
+      platform: "ios",
+      environment: "sandbox",
+      bundleId: IOS_BUNDLE_ID,
+    });
+    const outbound = consentWrap(patron.pk, patron.sk);
+    const response = await handleRequest(authed(`${BASE}/publish`, "POST", patron.sk, {
+      event: outbound,
+      relay: "wss://nos.lol",
+    }), hub);
+    expect(response.status).toBe(200);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe(`https://api.sandbox.push.apple.com/3/device/${TOKEN_B}`);
+    expect(calls[0].headers["apns-push-type"]).toBe("background");
+    expect(calls[0].headers["apns-priority"]).toBe("5");
+    expect(calls[0].headers["apns-topic"]).toBe(IOS_BUNDLE_ID);
+    expect(JSON.parse(calls[0].body)).toEqual({
+      aps: { "content-available": 1 },
+      courier_bridge: "wake",
+      reason: "payment_approval_consent",
+    });
+    for (const hidden of [outbound.content, outbound.sig, patron.pk, TOKEN_B, "npub", "nonce"]) {
+      expect(calls[0].body.includes(hidden)).toBe(false);
+    }
   });
 });
